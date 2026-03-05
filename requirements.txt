@@ -1,0 +1,13 @@
+streamlit
+rdkit
+torch
+transformers
+lightgbm
+scikit-learn
+plotly
+mols2grid
+biotite
+py3Dmol
+chembl_webresource_client
+joblib
+scipy

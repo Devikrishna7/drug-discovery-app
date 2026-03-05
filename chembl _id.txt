@@ -1,0 +1,11 @@
+Name,SMILES,Activity
+Aspirin,CC(=O)OC1=CC=CC=C1C(=O)O,Active
+Ibuprofen,CC(C)CC1=CC=C(C=C1)C(C)C(=O)O,Active
+Paracetamol,CC(=O)NC1=CC=C(C=C1)O,Active
+Caffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C,Active
+Nicotine,CN1CCC[C@H]1c2cccnc2,Active
+Donepezil,COC1=CC2=C(C=C1)C(CC3=CC=CC=C3)N(CC4=CC=CC=C4)CC2,Active
+Compound7,CC1=CC=C(C=C1)C(=O)NCC2=CC=CC=C2,Active
+Compound8,C1=CC=C(C=C1)C(=O)NC2=CC=CC=C2,Active
+Compound9,CCOC(=O)C1=CC=CC=C1,Inactive
+Compound10,CCN(CC)CCOC1=CC=CC=C1,Active
