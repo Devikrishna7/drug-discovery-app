@@ -639,8 +639,13 @@ def predict_bioactivity(smiles_list):
     # Filter to use only selected features
     df = df[features]
     
-    # Load model
-    model = lgb.Booster(model_file=f'{filepath}/trained_model.txt')
+    # Load model (using existing RandomForest model instead of missing LightGBM txt file)
+    import joblib
+    try:
+        model = joblib.load('bioactivity_model.pkl')
+    except Exception as e:
+        st.error(f"Failed to load bioactivity model: {e}")
+        return pd.DataFrame()
     
     # Make predictions
     y_predicted = model.predict(df)
@@ -672,7 +677,7 @@ def generate_prediction_csv(df):
 
 def calculate_descriptors_padel(smiles_list, temp_dir=None):
     """
-    Calculate descriptors using PaDEL software
+    Calculate descriptors using PaDEL software via padelpy Python wrapper
     
     Args:
         smiles_list (list): List of SMILES strings
@@ -681,28 +686,49 @@ def calculate_descriptors_padel(smiles_list, temp_dir=None):
     Returns:
         DataFrame: Calculated descriptors
     """
+    from padelpy import padeldescriptor
+    
     if temp_dir is None:
         temp_dir = tempfile.mkdtemp()
     
     # Create a temporary SMILES file
     filename = os.path.join(temp_dir, 'compounds.smi')
-    print("filename--------->", filename)
+    print(f"[DEBUG {time.strftime('%H:%M:%S')}] PaDEL: Writing {len(smiles_list)} SMILES to {filename}")
+    
     # Write SMILES to file
     with open(filename, 'w') as f:
         for i, smiles in enumerate(smiles_list):
-            print("smiles generating------>",smiles)
             f.write(f"{smiles}\tmol_{i}\n")
     
-    # Run PaDEL
+    # Run PaDEL via padelpy
     output_file = os.path.join(temp_dir, 'descriptors_output.csv')
-    print("output_file------->", output_file)
-    subprocess.run(f'models/padel.sh {filename}', 
-                  shell=True, check=True)
+    print(f"[DEBUG {time.strftime('%H:%M:%S')}] PaDEL: Computing descriptors (this may take a while)...")
+    
+    try:
+        t0 = time.time()
+        padeldescriptor(
+            mol_dir=filename,
+            d_file=output_file,
+            fingerprints=True,
+            descriptortypes=None,
+            detectaromaticity=True,
+            standardizenitro=True,
+            removesalt=True,
+            log=False,
+        )
+        print(f"[DEBUG {time.strftime('%H:%M:%S')}] PaDEL: Descriptors computed in {time.time()-t0:.2f}s")
+    except Exception as e:
+        print(f"[DEBUG {time.strftime('%H:%M:%S')}] PaDEL ERROR: {e}")
+        st.error(f"PaDEL descriptor calculation failed: {e}")
+        return None
     
     # Read descriptors
     if os.path.exists(output_file):
         df = pd.read_csv(output_file)
-        df = df.drop(columns=['Name'])
+        if 'Name' in df.columns:
+            df = df.drop(columns=['Name'])
+        
+        print(f"[DEBUG {time.strftime('%H:%M:%S')}] PaDEL: Generated {df.shape[1]} descriptors for {df.shape[0]} molecules")
         
         # Clean up
         os.remove(filename)
@@ -710,7 +736,7 @@ def calculate_descriptors_padel(smiles_list, temp_dir=None):
         
         return df
     else:
-        st.error("Failed to generate descriptors")
+        st.error("Failed to generate descriptors — output file not created")
         return None
 # Add these functions to the main.py file
 def main():
