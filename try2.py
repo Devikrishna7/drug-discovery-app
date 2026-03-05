@@ -34,6 +34,12 @@ import subprocess
 import lightgbm as lgb
 import pickle
 import os
+
+# Ensure Java is available to padelpy
+java_path = r"C:\Program Files\Microsoft\jdk-17.0.18.8-hotspot\bin"
+if java_path not in os.environ.get("PATH", ""):
+    os.environ["PATH"] = f"{java_path};{os.environ.get('PATH', '')}"
+
 from chembl_webresource_client.new_client import new_client
 # Advanced Molecular Property Prediction
 def fetch_protein_structure(sequence):
