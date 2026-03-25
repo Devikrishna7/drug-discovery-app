@@ -4,7 +4,9 @@ import numpy as np
 import streamlit as st
 import joblib
 from rdkit import Chem
-from rdkit.Chem import AllChem, Descriptors
+from rdkit.Chem import AllChem, Descriptors, Draw
+from rdkit import RDLogger
+RDLogger.DisableLog('rdApp.*')
 
 import os
 import platform
@@ -34,6 +36,10 @@ import subprocess
 import lightgbm as lgb
 import pickle
 import os
+
+from meeko import MoleculePreparation
+import plotly.express as px
+import plotly.graph_objects as go
 
 # Ensure Java is available to padelpy
 java_path = r"C:\Program Files\Microsoft\jdk-17.0.18.8-hotspot\bin"
@@ -323,14 +329,21 @@ def get_data():
         accept_multiple_files=False,
         key="fasta_file_uploader",
     )
+    new_seq = None
     if uploaded_file is not None:
-        st.session_state["protein_sequence"] = parse_fasta_file(uploaded_file)
+        new_seq = parse_fasta_file(uploaded_file)
 
     seq = st.text_area("2: Or input a protein amino acid sequence.", key="text")
     if seq:
-        st.session_state["protein_sequence"] = (
-            seq.strip().replace("\n", "").replace(" ", "")
-        )
+        new_seq = seq.strip().replace("\n", "").replace(" ", "")
+        
+    if new_seq:
+        if st.session_state.get("protein_sequence") != new_seq:
+            # Clear downstream data so it doesn't linger for the new sequence
+            for key in ["protein_3d_done", "protein_pdb", "protein_plddt", "ligands", "docking_done", "docking_res", "docking_ligand"]:
+                if key in st.session_state:
+                    del st.session_state[key]
+            st.session_state["protein_sequence"] = new_seq
 
 def get_configs():
     """
@@ -619,42 +632,81 @@ def calculate_descriptors(smiles):
     return combined_features
 
 # Function to predict bioactivity
-def predict_bioactivity(smiles_list):
+def predict_bioactivity(smiles_list, model_path):
     """
     Predict bioactivity for a list of molecules
     
     Args:
-        compound_name (str): Name of the compound (for model path)
         smiles_list (list): List of SMILES strings
+        model_path (str): Path to the uploaded unified model/features pickle
     
     Returns:
         DataFrame: Predictions with SMILES and IC50 values
     """
-    # Set up paths
-    filepath = f'models'
-    
-    # Calculate descriptors
-    df = calculate_descriptors_padel(smiles_list)
-    print("calculate_descriptors_padel--------->", calculate_descriptors_padel)
-    if df is None or df.empty:
+    # Calculate exact descriptors used to train the model
+    def calculate_model_features(smiles):
+        from rdkit.Chem import Descriptors, rdMolDescriptors, GraphDescriptors, AllChem
+        import rdkit.Chem.rdmolops as rdmolops
+        data = []
+        for s in smiles:
+            mol = Chem.MolFromSmiles(s)
+            if mol is None:
+                feat = {f: 0 for f in ['MW', 'LogP', 'HBD', 'HBA', 'TPSA', 'RotBonds', 'AromaticRings', 'HeavyAtoms', 'Complexity', 'Charge']}
+                for i in range(1024): feat[f"Morgan_{i}"] = 0
+                data.append(feat)
+                continue
+            try: complexity = GraphDescriptors.BertzCT(mol)
+            except: complexity = 0.0
+            
+            feat_dict = {
+                'MW': Descriptors.MolWt(mol),
+                'LogP': Descriptors.MolLogP(mol),
+                'HBD': rdMolDescriptors.CalcNumHBD(mol),
+                'HBA': rdMolDescriptors.CalcNumHBA(mol),
+                'TPSA': Descriptors.TPSA(mol),
+                'RotBonds': rdMolDescriptors.CalcNumRotatableBonds(mol),
+                'AromaticRings': rdMolDescriptors.CalcNumAromaticRings(mol),
+                'HeavyAtoms': mol.GetNumHeavyAtoms(),
+                'Complexity': complexity,
+                'Charge': rdmolops.GetFormalCharge(mol)
+            }
+            
+            fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=1024)
+            for i, bit in enumerate(fp):
+                feat_dict[f"Morgan_{i}"] = bit
+                
+            data.append(feat_dict)
+        return pd.DataFrame(data)
+
+    df = calculate_model_features(smiles_list)
+
+    if df.empty:
         return pd.DataFrame()
     
-    # Load selected features
-    features = pickle.load(open(f"{filepath}/selected_features.pkl", "rb"))
-    
-    # Filter to use only selected features
-    df = df[features]
-    
-    # Load model (using existing RandomForest model instead of missing LightGBM txt file)
+    # Load unified pipeline
     import joblib
     try:
-        model = joblib.load('bioactivity_model.pkl')
+        pipeline = joblib.load(model_path)
+        # Check if it's the unified dict or an old model
+        if isinstance(pipeline, dict) and 'model' in pipeline and 'features' in pipeline:
+            model = pipeline['model']
+            features = pipeline['features']
+        else:
+            st.error("Invalid model format! Please retrain the model to generate the unified bioactivity_model.pkl.")
+            return pd.DataFrame()
     except Exception as e:
-        st.error(f"Failed to load bioactivity model: {e}")
+        st.error(f"Failed to load the uploaded model pipeline: {e}")
+        return pd.DataFrame()
+    
+    # Filter to use only selected features (to ensure exact order)
+    try:
+        X = df[features]
+    except KeyError as e:
+        st.error(f"Missing required descriptors: {e}")
         return pd.DataFrame()
     
     # Make predictions
-    y_predicted = model.predict(df)
+    y_predicted = model.predict(X)
     
     # Convert predictions to IC50 values in nM
     ic50_values = [pow(10, -value) * 1000000000 for value in y_predicted]
@@ -744,18 +796,179 @@ def calculate_descriptors_padel(smiles_list, temp_dir=None):
     else:
         st.error("Failed to generate descriptors — output file not created")
         return None
+
+def get_pdb_center_and_size(pdb_string):
+    coords = []
+    for line in pdb_string.split('\n'):
+        if line.startswith('ATOM') or line.startswith('HETATM'):
+            try:
+                x = float(line[30:38].strip())
+                y = float(line[38:46].strip())
+                z = float(line[46:54].strip())
+                coords.append([x, y, z])
+            except ValueError:
+                pass
+    if not coords:
+        return [0, 0, 0], [20, 20, 20]
+    coords = np.array(coords)
+    center = coords.mean(axis=0)
+    # Cap the search box to a faster 15x15x15 Angstrom volume to simulate targeted local docking
+    size = np.array([15.0, 15.0, 15.0])
+    return center.tolist(), size.tolist()
+
+def prepare_receptor_pdbqt(pdb_string):
+    lines = []
+    for line in pdb_string.split('\n'):
+        if line.startswith('ATOM') or line.startswith('HETATM'):
+            element = line[76:78].strip().upper()
+            if not element:
+                element = line[12:16].strip()[0]
+            ad_type = element
+            if element == 'C': ad_type = 'C'
+            elif element == 'N': ad_type = 'N'
+            elif element == 'O': ad_type = 'OA'
+            elif element == 'S': ad_type = 'SA'
+            elif element == 'H': ad_type = 'HD'
+            elif element == 'P': ad_type = 'P'
+            pdbqt_line = f"{line[:66]:<66}    +0.000 {ad_type:<2}"
+            lines.append(pdbqt_line)
+    return "\n".join(lines)
+
+def run_vina_docking(receptor_pdb_string, ligand_smiles):
+    temp_dir = tempfile.mkdtemp()
+    receptor_path = os.path.join(temp_dir, 'receptor.pdbqt')
+    ligand_path = os.path.join(temp_dir, 'ligand.pdbqt')
+    out_path = os.path.join(temp_dir, 'out.pdbqt')
+    
+    # 1. Prepare Receptor
+    receptor_pdbqt = prepare_receptor_pdbqt(receptor_pdb_string)
+    with open(receptor_path, 'w') as f:
+        f.write(receptor_pdbqt)
+    center, size = get_pdb_center_and_size(receptor_pdb_string)
+    
+    # 2. Prepare Ligand (RDKit -> 3D -> Meeko)
+    mol = Chem.MolFromSmiles(ligand_smiles)
+    if mol is None:
+        return None, "Invalid ligand SMILES"
+    mol = Chem.AddHs(mol)
+    res = AllChem.EmbedMolecule(mol, randomSeed=42)
+    if res == -1:
+        # Fallback for difficult molecules
+        res = AllChem.EmbedMolecule(mol, randomSeed=42, useRandomCoords=True, maxAttempts=100)
+        if res == -1:
+            return None, "RDKit failed to generate 3D coordinates for this ligand."
+    
+    try:
+        # Limit max iterations so optimization doesn't hang on massive molecules
+        AllChem.MMFFOptimizeMolecule(mol, maxIters=50)
+    except ValueError:
+        pass # Optimization failed, but we still have an embedded conformer
+    
+    try:
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            preparator = MoleculePreparation()
+            preparator.prepare(mol)
+            pdbqt_string = preparator.write_pdbqt_string()
+            
+        with open(ligand_path, 'w') as f:
+            f.write(pdbqt_string)
+    except Exception as e:
+        return None, f"Ligand preparation failed: {e}"
+        
+    # 3. Run Vina
+    vina_exe = os.path.abspath('vina.exe')
+    if not os.path.exists(vina_exe):
+        return None, "vina.exe not found in the directory. Please download it."
+        
+    cmd = [
+        vina_exe,
+        '--receptor', receptor_path,
+        '--ligand', ligand_path,
+        '--out', out_path,
+        '--center_x', str(center[0]),
+        '--center_y', str(center[1]),
+        '--center_z', str(center[2]),
+        '--size_x', str(size[0]),
+        '--size_y', str(size[1]),
+        '--size_z', str(size[2]),
+        '--exhaustiveness', '1',
+        '--num_modes', '1',
+        '--cpu', str(max(1, os.cpu_count() - 1))
+    ]
+    
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as e:
+        return None, f"Vina failed: {e.stderr}"
+    
+    # Parse output affinities
+    if os.path.exists(out_path):
+        with open(out_path, 'r') as f:
+            out_pdbqt = f.read()
+            best_affinity = None
+            for line in out_pdbqt.split('\n'):
+                if line.startswith('REMARK VINA RESULT:'):
+                    best_affinity = float(line.split()[3])
+                    break
+            return {"affinity": best_affinity, "pose": out_pdbqt}, None
+    else:
+        return None, "Vina didn't produce an output file."
+
+def visualize_docking_pose(receptor_pdb_string, pose_pdbqt_string):
+    view = py3Dmol.view(width=800, height=500)
+    view.addModel(receptor_pdb_string, 'pdb')
+    view.setStyle({'model': 0}, {'cartoon': {'color': 'spectrum'}})
+    view.addSurface(py3Dmol.VDW, {'opacity': 0.6, 'color': 'lightblue'}, {'model': 0})
+    view.addModel(pose_pdbqt_string, 'pdbqt')
+    view.setStyle({'model': 1}, {'stick': {'colorscheme': 'magentaCarbon', 'radius': 0.2}})
+    view.zoomTo({'model': 1})
+    return view._make_html()
+
 # Add these functions to the main.py file
 def main():
     """
     Enhanced main application with bioactivity prediction
     """
     st.set_page_config(layout="wide")
+    
+    # App Name and Logo in Sidebar
+    st.sidebar.title("💊 DrugPred.")
+    st.sidebar.markdown("---")
+
     st.header("Drug Candidate Prediction")
     st.subheader("Advanced Drug Candidate Generation Platform")
     
+    # Theme Settings (Top Left Side)
+    import os
+    
+    # Force initialize the theme config on first start so it always matches the symbol
+    if not os.path.exists(".streamlit/config.toml"):
+        os.makedirs(".streamlit", exist_ok=True)
+        with open(".streamlit/config.toml", "w") as f:
+            f.write('[theme]\nbase="dark"\n')
+        st.rerun()
+        
+    current_theme = "light"
+    with open(".streamlit/config.toml", "r") as f:
+        if 'base="dark"' in f.read():
+            current_theme = "dark"
+            
+    is_dark = current_theme == "dark"
+    # If app is in dark mode, display 🌙. If light mode, display 🌞.
+    symbol = "🌙" if is_dark else "🌞"
+    if st.sidebar.button(symbol):
+        new_theme = "light" if is_dark else "dark"
+        os.makedirs(".streamlit", exist_ok=True)
+        with open(".streamlit/config.toml", "w") as f:
+            f.write(f'[theme]\nbase="{new_theme}"\n')
+        st.rerun()
+        
+
     # Add sidebar for advanced configurations
     st.sidebar.header("Advanced Options")
-    
+            
     # Bioactivity Prediction Section in sidebar
     st.sidebar.subheader("Bioactivity Prediction")
     
@@ -792,68 +1005,100 @@ def main():
         value=5
     )
     
-    # Existing methods
-    get_data()
-    get_configs()
+    # Create Tabs
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+        "🧬 1. Protein Seq", 
+        "👁️ 2. Protein 3D", 
+        "💊 3. Gen Ligands", 
+        "🎯 4. Bioactivity", 
+        "🧩 5. Docking", 
+        "📊 6. Analysis"
+    ])
+
+    with tab1:
+        st.subheader("1. Input Protein Sequence")
+        get_data()
+
+    with tab3:
+        st.subheader("3. Ligand Generation Configurations")
+        get_configs()
     
-    # Protein structure prediction section
-    if st.session_state.get("protein_sequence"):
-        st.subheader("Protein Structure Prediction")
-        if st.button("Predict Protein Structure"):
-            with st.spinner("Generating protein structure..."):
-                pdb_string, plDDT_value, error_message = fetch_protein_structure(st.session_state["protein_sequence"])
-                
-                if error_message:
-                    st.error(error_message)
-                else:
-                    st.success(f"Protein structure generated successfully!")
-                    st.write(f"Predicted plDDT Value: {plDDT_value}")
+    with tab2:
+        # Protein structure prediction section
+        if st.session_state.get("protein_sequence"):
+            st.subheader("2. Protein Structure Prediction")
+            if st.button("Predict Protein Structure"):
+                with st.spinner("Generating protein structure..."):
+                    pdb_string, plDDT_value, error_message = fetch_protein_structure(st.session_state["protein_sequence"])
                     
-                    # Protein visualization
-                    st.subheader("Protein Structure Visualization")
-                    protein_html = visualize_protein_streamlit(pdb_string)
-                    components.html(protein_html, width=800, height=400)
+                    if error_message:
+                        st.error(error_message)
+                    else:
+                        st.session_state["protein_pdb"] = pdb_string
+                        st.session_state["protein_plddt"] = plDDT_value
+                        st.session_state["protein_3d_done"] = True
+                        
+            if st.session_state.get("protein_3d_done"):
+                st.success(f"Protein structure generated successfully!")
+                st.write(f"Predicted plDDT Value: {st.session_state.get('protein_plddt')}")
+                
+                # Protein visualization
+                st.subheader("Protein Structure Visualization")
+                protein_html = visualize_protein_streamlit(st.session_state.get("protein_pdb"))
+                components.html(protein_html, width=800, height=400)
+        else:
+            st.info("Please input a protein sequence in Tab 1 first.")
 
-    # Drug generation with advanced analysis
-    if st.button("Generate Advanced Drug Candidates"):
-        generate()
-        
-        # Display additional analysis
+    with tab3:
+        # Drug generation with advanced analysis
+        if st.button("Generate Advanced Drug Candidates"):
+            generate()
+            
+            # Display additional analysis
+            if st.session_state.get("ligands") is not None:
+                # Property distribution charts
+                st.subheader("Molecular Property Distribution")
+                property_cols = st.columns(3)
+                
+                # Example property visualizations
+                properties_to_plot = [
+                    'Molecular Weight', 
+                    'LogP', 
+                    'Topological Polar Surface Area'
+                ]
+                
+                for i, prop in enumerate(properties_to_plot):
+                    with property_cols[i]:
+                        prop_data = st.session_state["ligands"][prop].copy()
+                        if isinstance(prop_data, pd.Series):
+                            prop_data.index.name = "Molecule Index"
+                            prop_data.name = prop
+                        st.bar_chart(prop_data)
+                
+                # Clustering results
+                st.subheader("Molecule Clustering")
+                cluster_counts = st.session_state["ligands"]['Cluster'].value_counts()
+                cluster_counts.index.name = "Cluster ID"
+                cluster_counts.name = "Number of Molecules"
+                st.bar_chart(cluster_counts)
+
         if st.session_state.get("ligands") is not None:
-            # Property distribution charts
-            st.subheader("Molecular Property Distribution")
-            property_cols = st.columns(3)
-            
-            # Example property visualizations
-            properties_to_plot = [
-                'Molecular Weight', 
-                'LogP', 
-                'Topological Polar Surface Area'
-            ]
-            
-            for i, prop in enumerate(properties_to_plot):
-                with property_cols[i]:
-                    st.bar_chart(st.session_state["ligands"][prop])
-            
-            # Clustering results
-            st.subheader("Molecule Clustering")
-            cluster_counts = st.session_state["ligands"]['Cluster'].value_counts()
-            st.bar_chart(cluster_counts)
+                display_results(
+                    st.session_state["ligands"].copy(), 
+                    smiles_column="smiles", 
+                    key="results"
+                )
 
-    if st.session_state.get("ligands") is not None:
-            display_results(
-                st.session_state["ligands"].copy(), 
-                smiles_column="smiles", 
-                key="results"
-            )
-
-    # New bioactivity prediction section
-    if chembl_file is not None:
-        st.subheader("Bioactivity Prediction")
-        chembl_ids = parse_chembl_file(chembl_file)
-        st.write(f"Loaded {len(chembl_ids)} CHEMBL IDs")
+    with tab4:
+        # New bioactivity prediction section
+        st.subheader("4. Bioactivity Prediction")
         
-        if model_file is not None:
+        has_predictions = st.session_state.get("ligands") is not None and "Predicted IC50 (nM)" in st.session_state["ligands"].columns
+
+        if chembl_file is not None and model_file is not None:
+            chembl_ids = parse_chembl_file(chembl_file)
+            st.write(f"Loaded {len(chembl_ids)} CHEMBL IDs")
+            
             # Save model to a temporary file
             with tempfile.NamedTemporaryFile(delete=False, suffix='.joblib') as temp_file:
                 temp_file.write(model_file.getvalue())
@@ -874,7 +1119,7 @@ def main():
                             smiles_list = st.session_state["ligands"]["smiles"].tolist()
                             
                             # Predict bioactivity
-                            df_predictions = predict_bioactivity(smiles_list)
+                            df_predictions = predict_bioactivity(smiles_list, model_path)
                             print("df_predictions--------->", df_predictions)
                             if not df_predictions.empty:
                                 # Merge with existing dataframe
@@ -884,27 +1129,107 @@ def main():
                                     right_on="SMILES",
                                     how="left"
                                 ).drop(columns=["SMILES"])
-                                
-                                # Sort by bioactivity (assuming lower IC50 is better)
-                                sorted_df = st.session_state["ligands"].sort_values("Predicted IC50 (nM)")
-                                
-                                # Display results
-                                st.subheader("Molecules Sorted by Predicted IC50")
-                                st.dataframe(sorted_df[["smiles", "Predicted IC50 (nM)", "Molecular Weight", "LogP"]])
-                                
-                                # Generate CSV
-                                csv = sorted_df.to_csv(index=False)
-                                
-                                # Download button
-                                st.download_button(
-                                    label="Download Predictions as CSV",
-                                    data=csv,
-                                    file_name="bioactivity_predictions.csv",
-                                    mime="text/csv"
-                                )
+                                has_predictions = True
                             else:
                                 st.error("Failed to generate predictions. Check PaDEL installation.")
                     else:
                         st.warning("Please generate molecules first!")
+        elif not has_predictions:
+            st.info("Upload CHEMBL IDs file and Bioactivity Model in sidebar to enable Bioactivity Prediction.")
+
+        # Render unconditionally if predictions exist in session state
+        if has_predictions:
+            sorted_df = st.session_state["ligands"].sort_values("Predicted IC50 (nM)")
+            
+            # Display results
+            st.subheader("Molecules Sorted by Predicted IC50")
+            st.dataframe(sorted_df[["smiles", "Predicted IC50 (nM)", "Molecular Weight", "LogP"]])
+            
+            # Add distribution graph for IC50
+            st.subheader("Distribution of Predicted IC50")
+            fig_ic50 = px.histogram(
+                sorted_df, 
+                x="Predicted IC50 (nM)",
+                nbins=15,
+                title="Bioactivity Distribution",
+                color_discrete_sequence=["#2E86C1"]
+            )
+            fig_ic50.update_layout(
+                xaxis_title="Predicted IC50 (nM)",
+                yaxis_title="Number of Molecules",
+                bargap=0.1,
+                template="plotly_white"
+            )
+            st.plotly_chart(fig_ic50)
+            
+            # Generate CSV
+            csv = sorted_df.to_csv(index=False)
+            
+            # Download button
+            st.download_button(
+                label="Download Predictions as CSV",
+                data=csv,
+                file_name="bioactivity_predictions.csv",
+                mime="text/csv"
+            )
+
+    with tab5:
+        # Molecular Docking Section
+        st.subheader("5. Molecular Docking (AutoDock Vina)")
+        if st.session_state.get("protein_sequence") and st.session_state.get("ligands") is not None:
+            ligand_smiles = st.selectbox("Select a generated ligand to dock:", st.session_state["ligands"]["smiles"])
+            if st.button("Run Docking Simulation"):
+                with st.spinner("Preparing receptor and ligand, then running Vina..."):
+                    if not st.session_state.get("protein_pdb"):
+                        pdb_string, plDDT, err = fetch_protein_structure(st.session_state["protein_sequence"])
+                        if err:
+                            st.error(err)
+                            pdb_string = None
+                        else:
+                            st.session_state["protein_pdb"] = pdb_string
+                            st.session_state["protein_plddt"] = plDDT
+                            st.session_state["protein_3d_done"] = True
+                    else:
+                        pdb_string = st.session_state.get("protein_pdb")
+
+                    if pdb_string:
+                        res, dock_err = run_vina_docking(pdb_string, ligand_smiles)
+                        if dock_err:
+                            st.error(f"Docking Error: {dock_err}")
+                        else:
+                            st.session_state["docking_res"] = res
+                            st.session_state["docking_done"] = True
+                            st.session_state["docking_ligand"] = ligand_smiles
+
+            if st.session_state.get("docking_done") and st.session_state.get("docking_res"):
+                res = st.session_state["docking_res"]
+                st.success(f"Docking completed for {st.session_state.get('docking_ligand')}! Best Binding Affinity: {res['affinity']} kcal/mol")
+                st.subheader("3D Docking Visualization")
+                pdb_string = st.session_state.get("protein_pdb")
+                if pdb_string:
+                    html_viz = visualize_docking_pose(pdb_string, res['pose'])
+                    components.html(html_viz, width=800, height=500, scrolling=False)
+        else:
+            st.info("Input a protein sequence and generate ligands first to perform docking.")
+            
+    with tab6:
+        # Plotly Data Analysis Section
+        st.subheader("6. Data Analysis (Interactive Plots)")
+        if st.session_state.get("ligands") is not None and "Predicted IC50 (nM)" in st.session_state["ligands"].columns:
+            df = st.session_state["ligands"]
+            
+            fig1 = px.scatter(df, x='LogP', y='Molecular Weight', color='Predicted IC50 (nM)',
+                              hover_data=['smiles'], title='Molecular Weight vs LogP (colored by IC50)')
+            st.plotly_chart(fig1, use_container_width=True)
+            
+            fig2 = px.histogram(df, x='Predicted IC50 (nM)', title='Distribution of Predicted IC50')
+            st.plotly_chart(fig2, use_container_width=True)
+            
+            if 'Cluster' in df.columns:
+                fig3 = px.box(df, x='Cluster', y='Predicted IC50 (nM)', title='Bioactivity across Different Clusters')
+                st.plotly_chart(fig3, use_container_width=True)
+        else:
+            st.info("Predict bioactivity first to view interactive plots.")
+
 if __name__ == "__main__":
     main()
